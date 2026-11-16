@@ -261,7 +261,11 @@ class RenderPageGui(unittest.TestCase):
             mock.patch.object(self.gui, 'discover_husk_passes',
                               side_effect=self._fake_husk_passes),
             mock.patch('pipeline_app.KeepAwake', FakeKeepAwake),
+
+            mock.patch.object(self.gui.RenderPage, '_ask_frame_mismatch',
+                              lambda page, msg, fix: self._mismatch(msg, fix)),
         ]
+        self.mismatches, self.mismatch_answer = [], 'continue'
         FakeKeepAwake.instances = []
         FakeSync.cancel = False
         FakeSync.created = []
@@ -272,6 +276,10 @@ class RenderPageGui(unittest.TestCase):
         os.environ['MAZE_PROJECT_ROOT'] = str(root)
         self.page = self.gui.RenderPage(root, root / 'pipeline')
         self.page._ask_full_scan_fallback = lambda *a: False
+
+    def _mismatch(self, msg, fix):
+        self.mismatches.append((msg, fix))
+        return self.mismatch_answer
 
     def tearDown(self):
         os.environ.pop('MAZE_PROJECT_ROOT', None)
@@ -518,31 +526,57 @@ class RenderPageGui(unittest.TestCase):
         self.assertEqual(pa.sync_problem_count(report), 1)
         self.assertEqual(pa.sync_problem_count({'error': 'x'}), 1)
 
+    def _usd_with_range(self, name, start, end):
+        usd = self.shot / 'houdini' / 'USD' / name
+        usd.write_text(f'#usda 1.0\n(\n    startTimeCode = {start}\n    endTimeCode = {end}\n)\n'
+                       'def RenderPass "beauty" {}\n')
+        return usd
+
     def test_frame_source(self):
         pa.write_shot_meta(self.shot, {**pa.read_shot_meta(self.shot), 'frame_range': '1001-1050'})
-        usd = self.shot / 'houdini' / 'USD' / 'SH010_v002.usda'
-        usd.write_text('#usda 1.0\n(\n    startTimeCode = 1\n    endTimeCode = 24\n)\n'
-                       'def RenderPass "beauty" {}\n')
+        self._usd_with_range('SH010_v002.usda', 1, 24)
         page = self.page
         page._ask_scan_references = lambda *a: False
+        src = page.frame_source_combo
+        spins = lambda: (page.start_frame_spin.value(), page.end_frame_spin.value())
+        saved = lambda: self.gui.RenderPage._saved_frame_source()
+        # Default: From USD file; the shot range is used until a USD with a range is read.
+        self.assertEqual(src.currentData(), 'usd')
         page.ctx_tabs.setCurrentIndex(0)
         page.shot_combo.setCurrentText('SH010')
-        spins = lambda: (page.start_frame_spin.value(), page.end_frame_spin.value())
-        self.assertEqual(page.frame_source_combo.currentData(), 'shot')
         self.assertEqual(spins(), (1001, 1050))
-        src = page.frame_source_combo
-        src.setCurrentIndex(src.findData('usd'))
         page.usd_combo.setCurrentText('SH010_v002.usda')
         self.assertTrue(self._wait(lambda: spins() == (1, 24)))
-        page.usd_combo.setCurrentText('SH010_v001.usda')  # no time codes
-        self.assertTrue(self._wait(lambda: page.frame_source_hint.text() == 'USD file has no frame range'))
-        self.assertEqual(spins(), (1, 24))
-        # Typing switches to Custom; Custom survives a context change.
+        # A USD without time codes falls back to the shot range, with a hint.
+        page.usd_combo.setCurrentText('SH010_v001.usda')
+        self.assertTrue(self._wait(lambda: page.frame_source_hint.text().startswith('USD file has no frame range')))
+        self.assertIn("using the shot's 1001-1050", page.frame_source_hint.text())
+        self.assertEqual(spins(), (1001, 1050))
+        # Typing switches to Custom, shows what it overrides, and is never saved.
+        page.usd_combo.setCurrentText('SH010_v002.usda')
+        self.assertTrue(self._wait(lambda: spins() == (1, 24)))
         page.start_frame_spin.setValue(5)
         self.assertEqual(src.currentData(), 'custom')
+        self.assertEqual(page.frame_source_hint.text(), 'Custom · shot is 1001-1050 · USD is 1-24')
+        self.assertEqual(saved(), 'usd')
+        self.assertEqual(self._new_page().frame_source_combo.currentData(), 'usd')
+        # Changing the USD or shot goes back to the saved source and its range.
+        page.usd_combo.setCurrentText('SH010_v001.usda')
+        self.assertEqual(src.currentData(), 'usd')
+        self.assertTrue(self._wait(lambda: spins() == (1001, 1050)))
+        page.start_frame_spin.setValue(7)
         page._on_context_changed()
-        self.assertEqual(spins(), (5, 24))
-        self.assertEqual(self._new_page().frame_source_combo.currentData(), 'custom')
+        self.assertEqual(src.currentData(), 'usd')
+        # Picking Custom from the dropdown isn't saved either; From shot is.
+        src.setCurrentIndex(src.findData('custom'))
+        self.assertEqual(saved(), 'usd')
+        src.setCurrentIndex(src.findData('shot'))
+        self.assertEqual(saved(), 'shot')
+        self.assertEqual(spins(), (1001, 1050))
+        # A 'custom' saved by an older version loads as From USD file.
+        from settings import set_render_setting
+        set_render_setting('render_frame_source', 'custom')
+        self.assertEqual(self._new_page().frame_source_combo.currentData(), 'usd')
         # hrender: USD source disabled, shot range used, choice kept.
         src.setCurrentIndex(src.findData('usd'))
         page.render_mode_combo.setCurrentIndex(page.render_mode_combo.findData('hrender'))
@@ -554,6 +588,92 @@ class RenderPageGui(unittest.TestCase):
         page.render_mode_combo.setCurrentIndex(0)
         page.ctx_tabs.setCurrentIndex(1)
         self.assertEqual(src.itemText(0), 'From asset')
+
+    def test_wheel_needs_focus(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        spin = self.page.start_frame_spin
+        before = spin.value()
+        event = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, 120),
+                            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+        spin.wheelEvent(event)
+        self.assertEqual(spin.value(), before)
+        self.assertFalse(event.isAccepted())
+        self.assertEqual(spin.focusPolicy(), Qt.StrongFocus)
+
+    def _mismatch_setup(self):
+        pa.write_shot_meta(self.shot, {**pa.read_shot_meta(self.shot), 'frame_range': '1-240'})
+        self._usd_with_range('SH010_v002.usda', 1, 240)
+        page = self.page
+        page._ask_scan_references = lambda *a: False
+        page.ctx_tabs.setCurrentIndex(0)
+        page.shot_combo.setCurrentText('SH010')
+        page.usd_combo.setCurrentText('SH010_v002.usda')
+        self.assertTrue(self._wait(lambda: page._listed_passes() == ['/Render/beauty'] or page._listed_passes()))
+        self.assertTrue(self._wait(lambda: page._usd_range == (1, 240)))
+        launched = []
+
+        def fake_launch(commands, *a, **k):
+            launched.append(commands)
+            page._render_launched = True
+        page._launch_render = fake_launch
+        page.version_combo.setCurrentIndex(page.version_combo.count() - 1)
+        return launched
+
+    def _frames_of(self, commands):
+        return sorted({int(c[c.index('-f') + 1]) for c in commands})
+
+    def test_mismatch_warning_on_render(self):
+        launched = self._mismatch_setup()
+        page = self.page
+        # Matching ranges: no warning.
+        with mock.patch.object(self.gui, 'SyncProgressDialog', FakeSync):
+            page._start_render()
+        self.assertEqual(self.mismatches, [])
+        self.assertEqual(self._frames_of(launched[-1]), list(range(1, 241)))
+        # 1001-1240: warned; Cancel renders nothing.
+        page._set_frames(1001, 1240)
+        self.mismatch_answer = 'cancel'
+        with mock.patch.object(self.gui, 'SyncProgressDialog', FakeSync):
+            page._start_render()
+        self.assertEqual(len(launched), 1)
+        msg, fix = self.mismatches[-1]
+        self.assertIn('rendering 1001-1240 · USD is 1-240 · shot is 1-240', msg)
+        self.assertIn("repeat its first or last frame", msg)
+        self.assertEqual(fix, 'Use USD Range (1-240)')
+        # Continue Anyway keeps 1001-1240.
+        self.mismatch_answer = 'continue'
+        with mock.patch.object(self.gui, 'SyncProgressDialog', FakeSync):
+            page._start_render()
+        self.assertEqual(self._frames_of(launched[-1]), list(range(1001, 1241)))
+        self.assertIn('Continued anyway', self.page.log_output.toPlainText())
+        # Use USD Range renders 1-240.
+        self.mismatch_answer = 'fix'
+        with mock.patch.object(self.gui, 'SyncProgressDialog', FakeSync):
+            page._start_render()
+        self.assertEqual(self._frames_of(launched[-1]), list(range(1, 241)))
+        self.assertEqual(page.frame_source_combo.currentData(), 'usd')
+        # A single test frame inside the range isn't warned about.
+        count = len(self.mismatches)
+        page._set_frames(100, 100)
+        with mock.patch.object(self.gui, 'SyncProgressDialog', FakeSync):
+            page._start_render()
+        self.assertEqual(len(self.mismatches), count)
+
+    def test_frame_range_mismatch_text(self):
+        m = pa.frame_range_mismatch
+        self.assertEqual(m((1, 240), (1, 240), (1, 240)), '')
+        self.assertEqual(m((1001, 1240), None, None), '')
+        self.assertEqual(m((5, 5), (1, 240), (1, 240)), '')
+        self.assertTrue(m((5, 5), (10, 240)))
+        text = m((1001, 1240), (1, 240))
+        self.assertEqual(text, "Frame range mismatch: rendering 1001-1240 · USD is 1-240. "
+                               "Frames outside the USD's range repeat its first or last frame.")
+        text = m((1, 240), (1, 240), (1001, 1240), what='asset')
+        self.assertEqual(text, 'Frame range mismatch: rendering 1-240 · USD is 1-240 · asset is 1001-1240.')
+        self.assertIn('shot is 1-100', m((1, 240), None, (1, 100)))
+        self.assertNotIn('repeat', m((1, 240), None, (1, 100)))
+        self.assertIn('repeat', m((1, 300), (1, 240), None))
 
     def test_settings_per_project(self):
         page = self.page

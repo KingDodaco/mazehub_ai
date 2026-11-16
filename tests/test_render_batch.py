@@ -209,11 +209,19 @@ class BatchGui(unittest.TestCase):
             mock.patch('settings.find_husk', return_value=str(self.husk)),
             mock.patch('pipeline_app.KeepAwake', self.FakeKeepAwake),
             mock.patch.object(self.gui, 'SyncProgressDialog', self.FakeSync),
+
+            mock.patch.object(self.gui.RenderPage, '_ask_frame_mismatch',
+                              lambda page, msg, fix: self._mismatch(msg, fix)),
         ]
+        self.mismatches, self.mismatch_answer = [], 'continue'
         for p in self.patches:
             p.start()
         self.page = self._new_page()
         self.launched = []
+
+    def _mismatch(self, msg, fix):
+        self.mismatches.append((msg, fix))
+        return self.mismatch_answer
 
     def tearDown(self):
         for p in self.patches:
@@ -323,6 +331,25 @@ class BatchGui(unittest.TestCase):
         retry = page._create_retry_batch(listed[0])
         self.assertEqual(retry['jobs'], {'/Render/passes/beauty': [4]})
         self.assertEqual(retry['machine_count'], 1)
+
+    def test_create_batch_warns_on_mismatch(self):
+        self._setup_render()  # renders 1-9; the shot is the default 1001-1240
+        page = self.page
+        page._ask_machine_count = lambda settings, **kw: 2
+        page._ask_render_first_slot = lambda batch: True
+        self.mismatch_answer = 'cancel'
+        page._create_batch_clicked()
+        self.assertEqual(pa.list_render_batches(self.root), [])
+        self.assertIn('rendering 1-9', self.mismatches[-1][0])
+        self.assertIn('shot is 1001-1240', self.mismatches[-1][0])
+        # Use Shot Range: the batch gets the shot's frames; rendering its slot isn't warned again.
+        self.mismatch_answer = 'fix'
+        count = len(self.mismatches)
+        page._create_batch_clicked()
+        self.assertEqual(len(self.mismatches), count + 1)
+        batch = pa.list_render_batches(self.root)[0]
+        frames = sorted({f for fr in batch['jobs'].values() for f in fr})
+        self.assertEqual((frames[0], frames[-1]), (1001, 1240))
 
     def test_running_slot_on_other_pc_asks(self):
         self._setup_render()

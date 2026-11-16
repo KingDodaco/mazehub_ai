@@ -8,7 +8,7 @@ import platform
 import urllib.request
 from pathlib import Path
 
-APP_VERSION = "0.15.0"
+APP_VERSION = "0.15.1"
 
 
 def _get_display_name():
@@ -1455,6 +1455,30 @@ def sync_problem_count(report):
     if report.get('error'):
         return 1
     return sum(len(report.get(k) or []) for k in ('unreadable_layers', 'failed', 'missing'))
+
+
+def frame_range_mismatch(render, usd=None, shot=None, what='shot'):
+    """Warning text when the frame range to render doesn't match the USD's or the shot's range.
+
+    Each range is (start, end) or None when unknown. Returns '' when every known range agrees,
+    or for a single test frame that lies inside them.
+    """
+    render = (int(render[0]), int(render[1]))
+    known = [tuple(int(v) for v in r) for r in (usd, shot) if r]
+    if not known or all(r == render for r in known):
+        return ''
+    if render[0] == render[1] and all(r[0] <= render[0] <= r[1] for r in known):
+        return ''
+    fmt = lambda r: f'{r[0]}-{r[1]}' if r[0] != r[1] else str(r[0])
+    parts = [f'rendering {fmt(render)}']
+    if usd:
+        parts.append(f'USD is {fmt(usd)}')
+    if shot:
+        parts.append(f'{what} is {fmt(shot)}')
+    text = 'Frame range mismatch: ' + ' · '.join(parts) + '.'
+    if usd and (render[0] < int(usd[0]) or render[1] > int(usd[1])):
+        text += " Frames outside the USD's range repeat its first or last frame."
+    return text
 
 
 def compact_frames(frames):

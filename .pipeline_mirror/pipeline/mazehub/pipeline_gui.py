@@ -39,7 +39,7 @@ from pipeline_app import (
     discover_usd_files, discover_husk_passes, scan_main_layer_passes,
     classify_render_failure, failed_frames_by_pass, strip_log_time, sync_problem_count,
     list_processes, is_mplay_process, kill_processes, resource_snapshot, format_resources,
-    resource_warnings, compact_frames, frame_runs, batch_log_path, machine_share,
+    resource_warnings, compact_frames, frame_range_mismatch, frame_runs, batch_log_path, machine_share,
     create_render_batch, list_render_batches, load_render_batch, write_machine_status,
     read_machine_status, slot_state, batch_slots, next_free_machine, batch_failed_frames,
     retry_batch_settings, delete_render_batch, batch_context_path, describe_share, describe_slot,
@@ -3872,7 +3872,7 @@ class HelpPage(QWidget):
         <p><b>Passes:</b> MazeHub looks for passes in the selected USD file only. If that file references other USD files, it asks before scanning them too, because on OneDrive that downloads them. Say no to use the passes from the main file; <b>Scan Referenced Files</b> does it later.</p>
         <p>Before husk renders, MazeHub downloads the files the USD references. If something fails to download or can't be found, choose <b>Render Anyway</b> or <b>Cancel Render</b>. <b>Skip Sync</b> stops a slow sync and renders with what's already on disk.</p>
         <p>You'll see progress for each frame and pass, with time estimates. You can pause or cancel at any time.</p>
-        <p><b>Advanced:</b> save the render log, skip the confirmation after the USD sync, override the resolution for quick renders (an exact size or a percentage of the USD's; use a Name such as <code>preview</code> so full-res frames aren't overwritten), and keep the computer awake while rendering, so the YT Screensaver isn't needed. With MPlay on, <b>Restart MPlay every</b> closes the MPlay window every N frames (and before a retry), because MPlay keeps every frame in memory and on long renders that can fill the RAM. Each frame's log ends with a <code>[resources]</code> line (free RAM and GPU memory, MPlay and MazeHub memory) so you can see if something is growing. <b>Frame Range</b> can come from the shot/asset, from the USD file's own start/end, or be typed in (Custom). These settings are saved for you, per project.</p>
+        <p><b>Advanced:</b> save the render log, skip the confirmation after the USD sync, override the resolution for quick renders (an exact size or a percentage of the USD's; use a Name such as <code>preview</code> so full-res frames aren't overwritten), and keep the computer awake while rendering, so the YT Screensaver isn't needed. With MPlay on, <b>Restart MPlay every</b> closes the MPlay window every N frames (and before a retry), because MPlay keeps every frame in memory and on long renders that can fill the RAM. Each frame's log ends with a <code>[resources]</code> line (free RAM and GPU memory, MPlay and MazeHub memory) so you can see if something is growing. <b>Frame Range</b> comes from the USD file's own start/end by default (the shot's/asset's range when the USD has none), from the shot/asset, or can be typed in (Custom). Custom only applies to the current selection: picking another shot, asset or USD file goes back to the saved source. If the frames to render don't match the USD's or shot's range, Render and Create Batch warn you first, because frames outside the USD's range repeat its first or last frame. These settings are saved for you, per project.</p>
         <p><b>Render batches</b> split one render over several PCs. Set everything up, press <b>Create Batch…</b> and choose how many machines; the frames are shared out in turn (machine 1 gets the 1st, N+1th, … frame). On each other PC open <b>Batches…</b>, pick the batch and press <b>Render Next Free Machine</b>. A batch carries all the settings (including MPlay, keep awake and the render log), and each machine's log is saved with the batch. When every machine is done the batch moves to <b>Finished</b>; frames that failed on any machine can go into a new batch with <b>Re-render Failed Frames…</b>. Batches live in the project's <code>mazehub/render_batches</code> folder, so the PCs need the project synced.</p>
         <p><b>Failed frames:</b> if a frame fails (for example Karma XPU runs out of GPU memory, or the renderer crashes), MazeHub waits a few seconds and renders it once more with the same settings, then moves on. Frames that fail twice are listed at the end of the log with the reason and a list to re-render, and in the Teams notification.</p>
         """)
@@ -4517,6 +4517,21 @@ class _RopDiscoveryWorker(QThread):
         self.ready.emit(self.generation, rops, raw_output or '')
 
 
+class FocusWheelSpinBox(QSpinBox):
+    """A spin box the mouse wheel only changes once it has been clicked into, so scrolling
+    the page past it never edits the value."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event):
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()  # let the page scroll instead
+
+
 class CollapsibleSection(QWidget):
     """A header button with an arrow that shows or hides its content widget."""
     toggled = Signal(bool)
@@ -5061,31 +5076,33 @@ class RenderPage(QWidget):
         self.frame_source_combo.addItem('From USD file', 'usd')
         self.frame_source_combo.addItem('Custom', 'custom')
         self.frame_source_combo.setToolTip(
+            "From USD file (default): the start/end time codes saved in the selected USD file;\n"
+            "the shot's or asset's range when the USD has none.\n"
             "From shot / asset: the frame range in the shot's or asset's info.\n"
-            "From USD file: the start/end time codes saved in the selected USD file.\n"
-            'Custom: type your own; typing in Start or End switches to Custom.')
-        idx = self.frame_source_combo.findData(get_render_setting('render_frame_source', 'shot'))
-        self.frame_source_combo.setCurrentIndex(max(idx, 0))
+            'Custom: type your own; typing in Start or End switches to Custom. Custom is not\n'
+            'remembered: picking another shot, asset or USD file goes back to the saved source.')
+        self.frame_source_combo.setCurrentIndex(self.frame_source_combo.findData(self._saved_frame_source()))
         self.frame_source_combo.currentIndexChanged.connect(self._on_frame_source_changed)
         frame_layout.addWidget(self.frame_source_combo)
         self._shot_range = None
         self._usd_range = None       # (start, end), 'none' or None while not read yet
         self._setting_frames = False
+        self._frame_range_note = ''
 
         frame_layout.addWidget(QLabel('Start:'))
-        self.start_frame_spin = QSpinBox()
+        self.start_frame_spin = FocusWheelSpinBox()
         self.start_frame_spin.setRange(0, 999999)
         self.start_frame_spin.setValue(1001)
         frame_layout.addWidget(self.start_frame_spin)
 
         frame_layout.addWidget(QLabel('End:'))
-        self.end_frame_spin = QSpinBox()
+        self.end_frame_spin = FocusWheelSpinBox()
         self.end_frame_spin.setRange(0, 999999)
         self.end_frame_spin.setValue(1240)
         frame_layout.addWidget(self.end_frame_spin)
 
         frame_layout.addWidget(QLabel('Interval:'))
-        self.interval_spin = QSpinBox()
+        self.interval_spin = FocusWheelSpinBox()
         self.interval_spin.setRange(1, 9999)
         self.interval_spin.setValue(1)
         self.interval_spin.setToolTip('Render every Nth frame (1 = every frame)')
@@ -5332,6 +5349,14 @@ class RenderPage(QWidget):
         self.render_btn.setToolTip(f'Resolution override: {res}' if res else '')
 
     # ---- Frame range source ------------------------------------------------
+    FRAME_SOURCES = ('usd', 'shot')  # the saved choices; Custom is never remembered
+
+    @classmethod
+    def _saved_frame_source(cls):
+        from settings import get_render_setting
+        saved = get_render_setting('render_frame_source', 'usd')
+        return saved if saved in cls.FRAME_SOURCES else 'usd'  # older versions saved 'custom'
+
     def _frame_source(self):
         source = self.frame_source_combo.currentData()
         if source == 'usd' and self._render_mode() == 'hrender':
@@ -5339,17 +5364,28 @@ class RenderPage(QWidget):
         return source
 
     def _on_frame_source_changed(self, _index):
-        self._save('render_frame_source', self.frame_source_combo.currentData())
+        source = self.frame_source_combo.currentData()
+        if source in self.FRAME_SOURCES:
+            self._save('render_frame_source', source)
         self._update_frame_range()
 
     def _on_frame_edited(self, _value):
-        if self._batch is not None or self._setting_frames or self.frame_source_combo.currentData() == 'custom':
+        if self._batch is not None or self._setting_frames:
+            return
+        if self.frame_source_combo.currentData() != 'custom':
+            self.frame_source_combo.blockSignals(True)
+            self.frame_source_combo.setCurrentIndex(self.frame_source_combo.findData('custom'))
+            self.frame_source_combo.blockSignals(False)
+        self._update_frame_range()
+
+    def _reset_custom_frame_source(self):
+        """Custom applies to the current selection only: a new shot/asset/USD goes back to the
+        saved source."""
+        if self._batch is not None or self.frame_source_combo.currentData() != 'custom':
             return
         self.frame_source_combo.blockSignals(True)
-        self.frame_source_combo.setCurrentIndex(self.frame_source_combo.findData('custom'))
+        self.frame_source_combo.setCurrentIndex(self.frame_source_combo.findData(self._saved_frame_source()))
         self.frame_source_combo.blockSignals(False)
-        self._save('render_frame_source', 'custom')
-        self.frame_source_hint.setVisible(False)
 
     def _set_frames(self, start, end):
         self._setting_frames = True
@@ -5359,26 +5395,102 @@ class RenderPage(QWidget):
         finally:
             self._setting_frames = False
 
+    def _known_usd_range(self):
+        if self._render_mode() == 'hrender' or not isinstance(self._usd_range, tuple):
+            return None
+        return self._usd_range
+
+    @staticmethod
+    def _fmt_range(r):
+        return f'{r[0]}-{r[1]}'
+
     def _update_frame_range(self):
         if self._batch is not None:
             return
         source = self._frame_source()
         hint = ''
-        what = 'Asset' if self._context_type() == 'asset' else 'Shot'
+        what = 'asset' if self._context_type() == 'asset' else 'shot'
         if source == 'shot':
             if self._shot_range:
                 self._set_frames(*self._shot_range)
             elif self._context():
-                hint = f'{what} has no frame range'
+                hint = f'{what.capitalize()} has no frame range'
         elif source == 'usd':
             if isinstance(self._usd_range, tuple):
                 self._set_frames(*self._usd_range)
             elif self._usd_range == 'none':
-                hint = 'USD file has no frame range'
+                if self._shot_range:
+                    self._set_frames(*self._shot_range)
+                    hint = f"USD file has no frame range: using the {what}'s {self._fmt_range(self._shot_range)}"
+                else:
+                    hint = f'USD file has no frame range, and neither does the {what}'
             elif self.usd_combo.currentText():
+                if self._shot_range:
+                    self._set_frames(*self._shot_range)
                 hint = "Reading the USD file's frame range…"
+            elif self._shot_range:
+                self._set_frames(*self._shot_range)
+        elif source == 'custom':
+            current = (self.start_frame_spin.value(), self.end_frame_spin.value())
+            others = []
+            if self._shot_range and tuple(self._shot_range) != current:
+                others.append(f'{what} is {self._fmt_range(self._shot_range)}')
+            usd = self._known_usd_range()
+            if usd and tuple(usd) != current:
+                others.append(f'USD is {self._fmt_range(usd)}')
+            if others:
+                hint = ' · '.join(['Custom'] + others)
         self.frame_source_hint.setText(hint)
         self.frame_source_hint.setVisible(bool(hint))
+
+    def _ask_frame_mismatch(self, message, fix_label):
+        """'fix', 'continue' or 'cancel'. fix_label is None when there is nothing to switch to."""
+        box = QMessageBox(self.window())
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle('Frame range mismatch')
+        box.setText(message)
+        fix_btn = box.addButton(fix_label, QMessageBox.AcceptRole) if fix_label else None
+        go_btn = box.addButton('Continue Anyway', QMessageBox.DestructiveRole)
+        cancel_btn = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(fix_btn or cancel_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if fix_btn is not None and clicked is fix_btn:
+            return 'fix'
+        return 'continue' if clicked is go_btn else 'cancel'
+
+    def _check_frame_range(self):
+        """Warn when the range to render doesn't match the USD's or the shot's range.
+        Returns False when the user cancels. Batch slots are never checked again."""
+        self._frame_range_note = ''
+        if self._batch is not None:
+            return True
+        render = (self.start_frame_spin.value(), self.end_frame_spin.value())
+        usd = self._known_usd_range()
+        what = 'asset' if self._context_type() == 'asset' else 'shot'
+        message = frame_range_mismatch(render, usd, self._shot_range, what=what)
+        if not message:
+            return True
+        target, source = (usd, 'usd') if usd else (self._shot_range, 'shot')
+        label = 'USD' if source == 'usd' else what.capitalize()
+        fix_label = (f'Use {label} Range ({self._fmt_range(target)})'
+                     if target and tuple(target) != render else None)
+        self._log(f'[warning] {message}')
+        choice = self._ask_frame_mismatch(message, fix_label)
+        if choice == 'cancel':
+            self._log('[info] Cancelled: frame range mismatch')
+            self._status('Cancelled: frame range mismatch', False)
+            return False
+        if choice == 'continue':
+            self._frame_range_note = f'[warning] {message} Continued anyway.'
+        if choice == 'fix':
+            self.frame_source_combo.blockSignals(True)
+            self.frame_source_combo.setCurrentIndex(self.frame_source_combo.findData(source))
+            self.frame_source_combo.blockSignals(False)
+            self._set_frames(*target)
+            self._update_frame_range()
+            self._log(f'[info] Using the {label} range {self._fmt_range(target)}')
+        return True
 
     # ---- Keep awake --------------------------------------------------------
     def _start_keep_awake(self):
@@ -5551,6 +5663,8 @@ class RenderPage(QWidget):
         return batch
 
     def _create_batch_clicked(self):
+        if not self._check_frame_range():
+            return
         batch = self._create_batch()
         if batch and self._ask_render_first_slot(batch):
             self._render_batch_slot(batch, 1)
@@ -5592,7 +5706,7 @@ class RenderPage(QWidget):
             'houdini': self.houdini_version_combo.currentIndex(),
             'engine': self.render_engine_combo.currentIndex(), 'order': self.render_order_combo.currentIndex(),
             'mplay': self.mplay_cb.isChecked(), 'mplay_restart': self.mplay_restart_spin.value(),
-            'frame_source': self.frame_source_combo.currentIndex(),
+            'frame_source': self.frame_source_combo.currentData(),
             'start': self.start_frame_spin.value(), 'end': self.end_frame_spin.value(),
             'interval': self.interval_spin.value(),
             'save_log': self.save_log_cb.isChecked(), 'skip_sync': self.skip_sync_confirm_cb.isChecked(),
@@ -5612,9 +5726,9 @@ class RenderPage(QWidget):
         self.render_name_combo.setCurrentText(snap['name'])
         self.version_combo.setCurrentIndex(min(snap['version'], self.version_combo.count() - 1))
         for combo, key in ((self.houdini_version_combo, 'houdini'), (self.render_engine_combo, 'engine'),
-                           (self.render_order_combo, 'order'), (self.res_mode_combo, 'res_mode'),
-                           (self.frame_source_combo, 'frame_source')):
+                           (self.render_order_combo, 'order'), (self.res_mode_combo, 'res_mode')):
             combo.setCurrentIndex(snap[key])
+        self.frame_source_combo.setCurrentIndex(max(self.frame_source_combo.findData(snap['frame_source']), 0))
         for cb, key in ((self.mplay_cb, 'mplay'), (self.save_log_cb, 'save_log'),
                         (self.skip_sync_confirm_cb, 'skip_sync'), (self.keep_awake_cb, 'keep_awake'),
                         (self.keep_screen_on_cb, 'keep_screen_on')):
@@ -5965,6 +6079,7 @@ class RenderPage(QWidget):
         self.version_combo.setCurrentIndex(-1)
 
     def _on_usd_changed(self, usd_name):
+        self._reset_custom_frame_source()
         self._refresh_passes()
 
     def _render_mode(self):
@@ -6363,6 +6478,8 @@ class RenderPage(QWidget):
             self._status(f'USD file not found: {usd_file}', False)
             return
 
+        if not self._check_frame_range():
+            return
         start = self.start_frame_spin.value()
         end = self.end_frame_spin.value()
         interval = self.interval_spin.value()
@@ -6436,6 +6553,8 @@ class RenderPage(QWidget):
                       f'{self._batch["machine_count"]} · frames {compact_frames(frames)}')
         else:
             self._log(f'Frames: {start}-{end} (interval {interval})')
+            if self._frame_range_note:
+                self._log(self._frame_range_note)
         self._log("Engine: from the USD's render settings" if render_engine == 'usd'
                   else f'Engine: Karma {render_engine.upper()}')
         self._log(f'Order: {self.render_order_combo.currentText()}')
@@ -6561,6 +6680,8 @@ class RenderPage(QWidget):
             self._log(f'[error] HIP file not found: {hip_file}')
             self._status(f'HIP file not found: {hip_file}', False)
             return
+        if not self._check_frame_range():
+            return
         start = self.start_frame_spin.value()
         end = self.end_frame_spin.value()
         interval = max(self.interval_spin.value(), 1)
@@ -6613,6 +6734,8 @@ class RenderPage(QWidget):
                       f'{self._batch["machine_count"]} · {len(commands)} ROP runs')
         else:
             self._log(f'Frames: {start}-{end} (interval {interval})')
+            if self._frame_range_note:
+                self._log(self._frame_range_note)
         self._log('')
         self._start_keep_awake()
 
