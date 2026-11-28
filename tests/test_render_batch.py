@@ -145,6 +145,63 @@ class Files(unittest.TestCase):
         self.assertEqual({x['id']: x['_state'] for x in listed},
                          {b['id']: 'finished', rb['id']: 'active'})
 
+    def _out(self, b, key, frame, mtime, size=10):
+        f = pa.batch_output_file(self.root, b, key, frame)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b'x' * size)
+        os.utime(f, (mtime, mtime))
+        return f
+
+    def test_resume_share_from_render_folder(self):
+        b = pa.create_render_batch(self.root, settings(), 2, now=NOW)
+        self.assertEqual(pa.batch_output_file(self.root, b, '/Render/beauty', 3),
+                         self.root / 'sequence' / 'SH010' / 'houdini' / 'render' / 'SH010_v003'
+                         / 'beauty' / 'SH010_beauty_v003_0003.exr')
+        # Nothing rendered yet: the whole share.
+        self.assertEqual(pa.resume_share(self.root, b, 1), (pa.machine_share(b, 1), 0, None))
+        self._out(b, '/Render/beauty', 1, NOW + 10)
+        self._out(b, '/Render/spec', 1, NOW + 20)
+        self._out(b, '/Render/beauty', 3, NOW + 30)  # newest: may be cut off, rendered again
+        self._out(b, '/Render/spec', 3, NOW + 25, size=0)  # empty: not finished
+        self._out(b, '/Render/beauty', 5, NOW - 60)  # older than the batch: an earlier render
+        self._out(b, '/Render/beauty', 2, NOW + 40)  # machine 2's frame: ignored
+        remaining, skipped, rerender = pa.resume_share(self.root, b, 1)
+        self.assertEqual(remaining, {'/Render/beauty': [3, 5, 7, 9], '/Render/spec': [3, 5, 7, 9]})
+        self.assertEqual(skipped, 2)
+        self.assertEqual(rerender, ('/Render/beauty', 3))
+        # Everything there: only the newest file is left.
+        for k in ('/Render/beauty', '/Render/spec'):
+            for i, f in enumerate((1, 3, 5, 7, 9)):
+                self._out(b, k, f, NOW + 100 + i + (50 if k == '/Render/spec' and f == 7 else 0))
+        remaining, skipped, rerender = pa.resume_share(self.root, b, 1)
+        self.assertEqual(remaining, {'/Render/beauty': [], '/Render/spec': [7]})
+        self.assertEqual(skipped, 9)
+
+    def test_resume_share_hrender(self):
+        s = settings(jobs={}, mode='hrender', usd_file=None, hip_file='shot.hip', render_name='fx look',
+                     rop_jobs={'/out/karma|/Render/beauty': {'rop': '/out/karma', 'pass': '/Render/beauty',
+                                                             'type': 'karma', 'frames': list(range(1, 9))},
+                               '/out/mantra|': {'rop': '/out/mantra', 'pass': '', 'type': 'ifd',
+                                                'frames': list(range(1, 9))}})
+        b = pa.create_render_batch(self.root, s, 2, now=NOW)
+        f = self._out(b, '/out/mantra|', 2, NOW + 5)
+        self.assertEqual(f.parent.name, 'mantra')
+        self.assertEqual(f.parent.parent.name, 'SH010_fx_look_v003')
+        self._out(b, '/out/karma|/Render/beauty', 2, NOW + 6)
+        self._out(b, '/out/karma|/Render/beauty', 4, NOW + 7)
+        remaining, skipped, rerender = pa.resume_share(self.root, b, 2)
+        self.assertEqual(remaining, {'/out/karma|/Render/beauty': [4, 6, 8], '/out/mantra|': [4, 6, 8]})
+        self.assertEqual((skipped, rerender), (2, ('/out/karma|/Render/beauty', 4)))
+        self.assertEqual(pa.frame_runs(remaining['/out/mantra|']), [(4, 8, 2)])
+
+    def test_new_run_resets_status(self):
+        b = pa.create_render_batch(self.root, settings(), 2, now=NOW)
+        pa.write_machine_status(b, 1, now=NOW, state='running', frames_done=3,
+                                failed=[{'key': '/Render/beauty', 'frame': 1, 'reason': 'x'}])
+        st = pa.write_machine_status(b, 1, now=NOW + 5, new_run=True, state='running', frames_done=3)
+        self.assertNotIn('failed', st)
+        self.assertEqual(st['frames_done'], 3)
+
     def test_hrender_retry(self):
         s = settings(jobs={}, mode='hrender', usd_file=None, hip_file='shot.hip',
                      rop_jobs={'/out/karma|/Render/beauty': {'rop': '/out/karma', 'pass': '/Render/beauty',
@@ -362,6 +419,46 @@ class BatchGui(unittest.TestCase):
         self.assertEqual(asked, ['OTHER-PC'])
         self.assertEqual(self.launched, [])
         self.assertIsNone(self.page._batch)
+
+    def test_stale_slot_resumes_from_render_folder(self):
+        self._setup_render()
+        batch = pa.create_render_batch(self.root, self.page._collect_render_settings(), 3)
+        with mock.patch.object(pa, 'machine_host', return_value='DEAD-PC'):
+            pa.write_machine_status(batch, 1, state='running', frames_done=0)
+        status_file = Path(batch['_dir']) / 'status' / 'machine_1.json'
+        st = json.loads(status_file.read_text())
+        st['updated_ts'] = 0  # silent for ages: stale
+        status_file.write_text(json.dumps(st))
+        t = time.time() + 5
+        for i, (key, frame) in enumerate([('/Render/passes/beauty', 1), ('/Render/passes/utility', 1),
+                                          ('/Render/passes/beauty', 4)]):
+            f = pa.batch_output_file(self.root, batch, key, frame)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b'exr')
+            os.utime(f, (t + i, t + i))
+        logged = []
+        page = self.page
+        orig_log = page._log
+        page._log = lambda msg: logged.append(msg) or orig_log(msg)
+        page._render_batch_slot(batch, 1)
+        cmds = self.launched[-1]
+        jobs = sorted((c[c.index('--pass') + 1].split('/')[-1], int(c[c.index('-f') + 1])) for c in cmds)
+        # Frame 1 is done; beauty 4 was the last file written, so it is rendered again.
+        self.assertEqual(jobs, [('beauty', 4), ('beauty', 7), ('utility', 4), ('utility', 7)])
+        self.assertIn('resuming, 2 already rendered', page.batch_banner_label.text())
+        self.assertTrue(any('Resuming: 2 frames' in m and 'beauty frame 4 again' in m for m in logged))
+        status = pa.read_machine_status(batch, 1)
+        self.assertEqual((status['state'], status['frames_done'], status['frames_total']), ('running', 2, 6))
+        self.assertEqual(status['host'], pa.machine_host())
+
+    def test_first_take_ignores_render_folder(self):
+        self._setup_render()
+        batch = pa.create_render_batch(self.root, self.page._collect_render_settings(), 3)
+        f = pa.batch_output_file(self.root, batch, '/Render/passes/beauty', 1)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b'exr')
+        self.page._render_batch_slot(batch, 1)
+        self.assertEqual(len(self.launched[-1]), 6)
 
     def test_settings_restored_and_not_saved(self):
         self._setup_render()

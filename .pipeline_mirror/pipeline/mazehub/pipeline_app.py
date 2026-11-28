@@ -8,7 +8,7 @@ import platform
 import urllib.request
 from pathlib import Path
 
-APP_VERSION = "0.15.1"
+APP_VERSION = "0.15.2"
 
 
 def _get_display_name():
@@ -2294,6 +2294,50 @@ def batch_context_path(project_root, batch):
     return Path(project_root).joinpath(*[p for p in re.split(r'[\\/]+', batch['context']['rel_path']) if p])
 
 
+def batch_pass_name(batch, key):
+    """Render-folder pass name for a job key (husk: pass path, hrender: 'rop|pass')."""
+    if batch.get('mode') == 'hrender':
+        rop, _, render_pass = str(key).partition('|')
+        key = render_pass or rop
+    return str(key).rstrip('/').split('/')[-1]
+
+
+def batch_output_file(project_root, batch, key, frame):
+    name, _ = clean_render_name(batch.get('render_name') or '')
+    render_base = batch_context_path(project_root, batch) / 'houdini' / 'render'
+    return render_output_path(render_base, batch['context']['name'], name, batch['version'],
+                              batch_pass_name(batch, key), int(frame))
+
+
+def resume_share(project_root, batch, n):
+    """What is left of machine n's share, judged by the render folder on this PC.
+
+    Frames whose output exists (non-empty, written after the batch was created, so files left by
+    an earlier render into the same version don't count) are skipped, except the single newest
+    file, which may have been cut off mid-write and is rendered again. Returns
+    (remaining share, skipped count, (key, frame) rendered again or None).
+    """
+    share = machine_share(batch, n)
+    try:
+        since = time.mktime(time.strptime(batch.get('created_at') or '', '%Y-%m-%d %H:%M:%S'))
+    except ValueError:
+        since = 0
+    existing = {}
+    for key, frames in share.items():
+        for f in frames:
+            try:
+                st = batch_output_file(project_root, batch, key, f).stat()
+            except OSError:
+                continue
+            if st.st_size > 0 and st.st_mtime >= since:
+                existing[(key, f)] = st.st_mtime
+    rerender = max(existing, key=lambda kf: (existing[kf], kf[1])) if existing else None
+    if rerender:
+        del existing[rerender]
+    remaining = {k: [f for f in fr if (k, f) not in existing] for k, fr in share.items()}
+    return remaining, len(existing), rerender
+
+
 def _status_path(batch, n):
     return Path(batch['_dir']) / 'status' / f'machine_{int(n)}.json'
 
@@ -2302,10 +2346,11 @@ def read_machine_status(batch, n):
     return _batch_read_json(_status_path(batch, n))
 
 
-def write_machine_status(batch, n, now=None, **fields):
-    """Machine n's status; only the PC rendering slot n writes this file."""
+def write_machine_status(batch, n, now=None, new_run=False, **fields):
+    """Machine n's status; only the PC rendering slot n writes this file. new_run starts it afresh
+    (first take, or taken over, possibly resuming with frames_done > 0)."""
     status = read_machine_status(batch, n) or {}
-    if fields.get('state') == 'running' and fields.get('frames_done') == 0:
+    if new_run or (fields.get('state') == 'running' and fields.get('frames_done') == 0):
         status = {}  # a new run of this slot (first take, or taken over)
     status.update(fields)
     status.update({'machine': int(n), 'host': machine_host(), 'user': machine_user(),

@@ -43,6 +43,7 @@ from pipeline_app import (
     create_render_batch, list_render_batches, load_render_batch, write_machine_status,
     read_machine_status, slot_state, batch_slots, next_free_machine, batch_failed_frames,
     retry_batch_settings, delete_render_batch, batch_context_path, describe_share, describe_slot,
+    resume_share, batch_pass_name,
     latest_machine_log, machine_host, BATCH_STATUS_INTERVAL, batch_jobs,
     clean_render_name, existing_render_names, render_versions,
     render_version_dir, render_output_path,
@@ -4815,6 +4816,8 @@ class RenderPage(QWidget):
         self._batch = None
         self._batch_machine = None
         self._batch_share = {}
+        self._batch_full_share = {}
+        self._batch_resume_note = ''
         self._batch_snapshot = None
         self._batch_last_status = 0.0
         self._batch_frames_done = 0
@@ -5807,9 +5810,11 @@ class RenderPage(QWidget):
             self._set_frames(mine[0], mine[-1])
         self._refresh_passes()
 
-    def _enter_batch(self, batch, n):
-        """Switch the Render tab to rendering machine n of batch. Raises ValueError."""
-        share = machine_share(batch, n)
+    def _enter_batch(self, batch, n, share=None, already_done=0):
+        """Switch the Render tab to rendering machine n of batch (only the frames in share, by
+        default the whole share). Raises ValueError."""
+        full = machine_share(batch, n)
+        share = full if share is None else share
         if not any(share.values()):
             raise ValueError(f'Machine {n} has no frames in this batch')
         ctx_path = batch_context_path(self.project_root, batch)
@@ -5825,7 +5830,8 @@ class RenderPage(QWidget):
         self._batch = batch
         self._batch_machine = int(n)
         self._batch_share = share
-        self._batch_frames_done = 0
+        self._batch_full_share = full
+        self._batch_frames_done = int(already_done)
         try:
             self._apply_batch(batch)
             if self.usd_combo.currentText() != (batch.get('usd_file') or '') and batch['mode'] == 'husk':
@@ -5838,7 +5844,8 @@ class RenderPage(QWidget):
         frames = sorted({f for fr in share.values() for f in fr})
         self.batch_banner_label.setText(
             f'<b>Batch</b> {batch["id"]} · <b>Machine {n} of {batch["machine_count"]}</b> · '
-            f'frames {compact_frames(frames)} ({len(frames)})')
+            f'frames {compact_frames(frames)} ({len(frames)})'
+            + (f' · resuming, {already_done} already rendered' if already_done else ''))
         self.batch_banner.setVisible(True)
         self.leave_batch_btn.setEnabled(False)
         self.render_btn.setText(f'Render Machine {n} of {batch["machine_count"]}')
@@ -5848,6 +5855,8 @@ class RenderPage(QWidget):
         self._batch = None
         self._batch_machine = None
         self._batch_share = {}
+        self._batch_full_share = {}
+        self._batch_resume_note = ''
         self._batch_snapshot = None
         self.batch_banner.setVisible(False)
         self.render_btn.setText('Render Selected Passes')
@@ -5866,16 +5875,16 @@ class RenderPage(QWidget):
             self._write_batch_status('cancelled')
         self._leave_batch()
 
-    def _write_batch_status(self, state, failures=None):
+    def _write_batch_status(self, state, failures=None, new_run=False):
         batch, n = self._batch, self._batch_machine
         if batch is None:
             return
         fields = {'state': state, 'frames_done': self._batch_frames_done,
-                  'frames_total': sum(len(fr) for fr in self._batch_share.values())}
+                  'frames_total': sum(len(fr) for fr in (self._batch_full_share or self._batch_share).values())}
         if failures is not None:
             fields['failed'] = failures
         try:
-            write_machine_status(batch, n, **fields)
+            write_machine_status(batch, n, new_run=new_run, **fields)
             self._batch_last_status = time.monotonic()
         except OSError as e:
             self._log(f'[warning] Could not update the batch status: {e}')
@@ -5914,12 +5923,26 @@ class RenderPage(QWidget):
         if state == 'running' and status.get('host') != machine_host():
             if not self._confirm_take_slot(batch, n, status):
                 return
+        share, skipped, rerender = None, 0, None
+        if status and state != 'done':  # taken before: carry on from the render folder
+            try:
+                share, skipped, rerender = resume_share(self.project_root, batch, n)
+            except (OSError, ValueError) as e:
+                self._log(f'[warning] Could not check the render folder for finished frames: {e}')
         try:
-            self._enter_batch(batch, n)
+            self._enter_batch(batch, n, share=share, already_done=skipped)
         except ValueError as e:
             self._batch_error(str(e))
             return
-        self._write_batch_status('running')
+        self._batch_resume_note = ''
+        if skipped or rerender:
+            self._batch_resume_note = (
+                f'[info] Resuming: {skipped} frame{"s" if skipped != 1 else ""} already in the '
+                'render folder, skipped')
+            if rerender:
+                self._batch_resume_note += (f'; rendering {batch_pass_name(batch, rerender[0])} '
+                                            f'frame {rerender[1]} again in case it was cut off')
+        self._write_batch_status('running', new_run=True)
         self._start_render()
         if not self._render_launched and self._batch is not None:
             # Validation failed or the sync was cancelled: give the slot back.
@@ -6551,6 +6574,8 @@ class RenderPage(QWidget):
         if self._batch is not None:
             self._log(f'Batch: {self._batch["id"]} · machine {self._batch_machine} of '
                       f'{self._batch["machine_count"]} · frames {compact_frames(frames)}')
+            if self._batch_resume_note:
+                self._log(self._batch_resume_note)
         else:
             self._log(f'Frames: {start}-{end} (interval {interval})')
             if self._frame_range_note:
@@ -6732,6 +6757,8 @@ class RenderPage(QWidget):
         if self._batch is not None:
             self._log(f'Batch: {self._batch["id"]} · machine {self._batch_machine} of '
                       f'{self._batch["machine_count"]} · {len(commands)} ROP runs')
+            if self._batch_resume_note:
+                self._log(self._batch_resume_note)
         else:
             self._log(f'Frames: {start}-{end} (interval {interval})')
             if self._frame_range_note:
